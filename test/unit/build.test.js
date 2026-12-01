@@ -23,6 +23,7 @@ const _sharedConfig = {
     sortCollectionBy: "created",
     pageUpdatedAttribute: "modified",
     pagePublishedAttribute: "created",
+    writeConcurrency: 16,
   },
   hooks: {
     loadLibs: [],
@@ -84,6 +85,10 @@ const mockLogger = {
     return logger
   },
 }
+
+// The write phase uses the real implementation
+mockHelpers.forEachWithConcurrency =
+  require("../../src/helpers").forEachWithConcurrency
 
 // Mock the require calls
 require.cache[require.resolve("../../src/config")] = { exports: mockConfig }

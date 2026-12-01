@@ -502,12 +502,51 @@ const jsonSafeParse = (jsonStr, specialValues) => {
   return restoreSpecialValues(parsed)
 }
 
+/**
+ * Returns a copy of a string that does not reference any other string.
+ * Strings built from pieces of other strings (e.g. cheerio's $.html() output)
+ * keep those other strings in memory, often several times their own size.
+ * The JSON round trip keeps the string exactly, lone surrogates included.
+ * (Reading one character also flattens a string in V8 and costs 3x less, but
+ * it depends on V8 internals: if they change, the memory comes back silently.)
+ */
+const flattenString = (str) => JSON.parse(JSON.stringify(str))
+
+/**
+ * Calls the async function fn(item, index) for each item, with at most
+ * `concurrency` calls running at the same time. Items start in order.
+ * Infinity starts all calls at once. A value that does not convert to a
+ * number of at least 1 means one call at a time. If a call rejects, the
+ * returned promise rejects at once, and no new call starts (the calls already
+ * running go on).
+ */
+const forEachWithConcurrency = async (items, concurrency, fn) => {
+  const limit = Math.floor(Number(concurrency))
+  const workerCount = Math.min(limit >= 1 ? limit : 1, items.length)
+  let next = 0
+  let failed = false
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const index = next++
+      try {
+        await fn(items[index], index)
+      } catch (err) {
+        failed = true
+        throw err
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, worker))
+}
+
 module.exports = {
   AT_FILE_ATTRIBUTE_REGEX,
   AT_GENERIC_ATTRIBUTE_REGEX,
   computePageId,
   computeParentId,
   findCollectionById,
+  flattenString,
+  forEachWithConcurrency,
   getAbsoluteURL,
   getBuildEntries,
   getChildrenPages,

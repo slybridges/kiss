@@ -82,6 +82,10 @@ const defaultConfig = {
     pageData: initialPageData,
     pagePublishedAttribute: "created",
     pageUpdatedAttribute: "modified",
+    // number of pages and images written at the same time. Memory grows with
+    // it. The libuv thread pool (UV_THREADPOOL_SIZE, 4 threads by default)
+    // runs the file writes and image encodes: 16 keeps it busy.
+    writeConcurrency: 16,
   },
   dirs: {
     content: "content", // where to load documents from

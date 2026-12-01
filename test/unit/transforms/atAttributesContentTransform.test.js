@@ -1,7 +1,8 @@
-const { describe, it, beforeEach } = require("node:test")
+const { describe, it, beforeEach, afterEach } = require("node:test")
 const assert = require("assert/strict")
 const atAttributesContentTransform = require("../../../src/transforms/atAttributesContentTransform")
 const {
+  createCapturingLogger,
   createMockConfig,
   createMockPage,
 } = require("../../../test-utils/helpers")
@@ -360,6 +361,7 @@ describe("atAttributesContentTransform", () => {
       )
 
       // Should return unchanged
+      assert.equal(result, page)
       assert.equal(result.title, "No attributes here")
       assert.equal(result.content, "Just plain text")
     })
@@ -379,6 +381,7 @@ describe("atAttributesContentTransform", () => {
       )
 
       // Should return unchanged (email addresses don't match attribute pattern)
+      assert.equal(result, page)
       assert.equal(result.title, "Contact us at admin@example.com")
       assert.equal(result.content, "Email: support@test.org")
     })
@@ -630,11 +633,10 @@ describe("atAttributesContentTransform", () => {
       assert.equal(result.title, 'Site with "quotes" and \\ backslashes')
     })
 
-    it("should preserve functions in pages", () => {
+    it("should preserve functions in an attribute that has @attributes", () => {
       const testFunc = () => "test"
       const page = createMockPage({
-        title: "@data:site.title",
-        myFunction: testFunc,
+        seo: { title: "@data:site.title", myFunction: testFunc },
         _meta: { id: "./test" },
       })
 
@@ -644,16 +646,50 @@ describe("atAttributesContentTransform", () => {
         config,
         context,
       )
-      assert.equal(result.title, "Test Site")
-      assert.equal(typeof result.myFunction, "function")
-      assert.equal(result.myFunction(), "test")
+      assert.equal(result.seo.title, "Test Site")
+      assert.equal(result.seo.myFunction, testFunc)
     })
 
-    it("should preserve dates", () => {
+    it("should preserve dates and undefined in attributes that have @attributes", () => {
       const testDate = new Date("2024-01-01")
+      const otherDate = new Date("2025-01-01")
+      const page = createMockPage({
+        seo: { title: "@data:site.title", date: testDate, empty: undefined },
+        nav: { link: "@data:site.url", date: otherDate },
+        _meta: { id: "./test" },
+      })
+
+      const result = atAttributesContentTransform(
+        page,
+        options,
+        config,
+        context,
+      )
+      assert.equal(result.seo.title, "Test Site")
+      assert.equal(result.seo.date, testDate)
+      assert.ok("empty" in result.seo)
+      assert.equal(result.seo.empty, undefined)
+      // each attribute restores its own special values
+      assert.equal(result.nav.link, "https://example.com")
+      assert.equal(result.nav.date, otherDate)
+    })
+  })
+
+  describe("in-place update", () => {
+    it("updates the page in place and keeps the values that have no @attribute", () => {
+      const keep = { x: 1 }
+      const contact = { email: "a@b.com" }
+      const shared = { link: "@data:site.url" }
+      const created = new Date("2024-01-01")
+      const fn = () => 1
       const page = createMockPage({
         title: "@data:site.title",
-        created: testDate,
+        keep,
+        contact,
+        nav: shared,
+        created,
+        fn,
+        nothing: null,
         _meta: { id: "./test" },
       })
 
@@ -663,9 +699,168 @@ describe("atAttributesContentTransform", () => {
         config,
         context,
       )
-      assert.equal(result.title, "Test Site")
-      assert(result.created instanceof Date)
-      assert.equal(result.created.toISOString(), testDate.toISOString())
+
+      // page indexes and collections hold the page object: they see the result
+      assert.equal(result, page)
+      assert.equal(page.title, "Test Site")
+      assert.equal(page.keep, keep)
+      assert.equal(page.contact, contact)
+      assert.equal(page.created, created)
+      assert.equal(page.fn, fn)
+      assert.equal(page.nothing, null)
+      // a value shared with other pages is not changed
+      assert.equal(shared.link, "@data:site.url")
+      assert.equal(page.nav.link, "https://example.com")
     })
+
+    it("skips a top-level object whose toJSON() returns undefined", () => {
+      const odd = { toJSON: () => undefined }
+      const page = createMockPage({
+        odd,
+        title: "@data:site.title",
+        _meta: { id: "./test" },
+      })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.odd, odd)
+      assert.equal(page.title, "Test Site")
+    })
+
+    it("resolves @attributes in top-level class instances", () => {
+      class Cta {
+        constructor() {
+          this.url = "@data:site.url"
+        }
+      }
+      const page = createMockPage({ cta: new Cta(), _meta: { id: "./test" } })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.cta.url, "https://example.com")
+    })
+
+    it("does not replace the start of a longer @attribute", () => {
+      context.pages["./home"] = createMockPage({
+        permalink: "/home/",
+        _meta: { id: "./home" },
+        id: "home",
+        lang: "en",
+      })
+      context.pages["./homepage"] = createMockPage({
+        permalink: "/homepage/",
+        _meta: { id: "./homepage" },
+        id: "homepage",
+        lang: "en",
+      })
+      const page = createMockPage({
+        links: "@id:home and @id:homepage",
+        lang: "en",
+        _meta: { id: "./test" },
+      })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.links, "/home/ and /homepage/")
+    })
+  })
+
+  describe("@data value types", () => {
+    let originalLogger
+    let captured
+
+    beforeEach(() => {
+      originalLogger = global.logger
+      const capturing = createCapturingLogger()
+      global.logger = capturing.logger
+      captured = capturing.captured
+    })
+
+    afterEach(() => {
+      global.logger = originalLogger
+    })
+
+    it("writes numbers, booleans and dates as text", () => {
+      context.site.year = 2026
+      context.site.open = true
+      context.site.built = new Date("2024-01-01T00:00:00.000Z")
+      const page = createMockPage({
+        footer: "© @data:site.year @data:site.open @data:site.built",
+        _meta: { id: "./test" },
+      })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.footer, "© 2026 true 2024-01-01T00:00:00.000Z")
+      assert.equal(captured.error.length, 0)
+    })
+
+    it("logs an error for a value that holds an @attribute, and does not resolve it", () => {
+      context.site.link = "@id:home"
+      const page = createMockPage({
+        footer: "see @data:site.link",
+        _meta: { id: "./test" },
+      })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.footer, "see @id:home")
+      assert.equal(captured.error.length, 1)
+      assert.match(captured.error[0][0], /Nested @attributes/)
+    })
+
+    it("does not log an error for text that is not an @attribute", () => {
+      context.site.help = "Write @id: then the page id, or ops@host:8080"
+      const page = createMockPage({
+        footer: "@data:site.help",
+        _meta: { id: "./test" },
+      })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.footer, "Write @id: then the page id, or ops@host:8080")
+      assert.equal(captured.error.length, 0)
+    })
+
+    it("logs an error for a page reference whose permalink is not text", () => {
+      context.pages["./about"] = createMockPage({
+        permalink: () => "/about/",
+        _meta: { id: "./about" },
+        id: "about",
+        lang: "en",
+      })
+      const page = createMockPage({
+        link: "@id:about",
+        lang: "en",
+        _meta: { id: "./test" },
+      })
+
+      atAttributesContentTransform(page, options, config, context)
+
+      assert.equal(page.link, "about")
+      assert.equal(captured.error.length, 1)
+      assert.match(captured.error[0][0], /type 'function'/)
+    })
+
+    for (const [type, value] of [
+      ["object", { a: 1 }],
+      ["null", null],
+      ["function", () => 1],
+      ["invalid date", new Date("nope")],
+    ]) {
+      it(`logs an error for a value of type ${type} and keeps the path`, () => {
+        context.site.value = value
+        const page = createMockPage({
+          seo: { value: "@data:site.value" },
+          _meta: { id: "./test" },
+        })
+
+        atAttributesContentTransform(page, options, config, context)
+
+        assert.equal(page.seo.value, "site.value")
+        assert.equal(captured.error.length, 1)
+        assert.match(captured.error[0][0], new RegExp(`type '${type}'`))
+      })
+    }
   })
 })
