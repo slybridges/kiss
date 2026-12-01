@@ -3,7 +3,16 @@ const cheerio = require("cheerio")
 const path = require("path")
 const sharp = require("sharp")
 
-const { getBuildEntries, getPageFromSource, isValidURL } = require("../helpers")
+const {
+  flattenString,
+  forEachWithConcurrency,
+  getBuildEntries,
+  getPageFromSource,
+  isValidURL,
+} = require("../helpers")
+
+// number of images read with sharp at the same time
+const IMAGE_CONCURRENCY = 20
 
 const META_SELECTORS = [
   "meta[property='og:image']",
@@ -20,17 +29,18 @@ const imageContextTransform = async (context, options, config, buildFlags) => {
   const uniqueImageIds = new Set()
   const imageReferences = []
 
-  // Cache lookups to avoid repeated O(n) searches
-  // Maps pageId:src to imgId (or null for not found)
-  // This prevents redundant getPageFromSource calls for repeated images
-  const seenSources = new Map()
-
   // Phase 1: Discovery - collect image IDs and references only
   // We don't process images yet, just identify what needs processing
   for (let [id, page] of entries) {
     if (!page._html || !page.permalink) {
       continue
     }
+
+    // Cache lookups to avoid repeated O(n) searches
+    // Maps the image sources of this page to imgId (or null for not found)
+    // This prevents redundant getPageFromSource calls for repeated images.
+    // One cache per page: its keys keep parts of the page HTML in memory.
+    const seenSources = new Map()
 
     const $ = cheerio.load(page._html)
 
@@ -177,33 +187,25 @@ const imageContextTransform = async (context, options, config, buildFlags) => {
     $.root().empty()
   }
 
-  // Phase 2: Process unique images in small batches
-  // Process only a few images at a time to avoid heap exhaustion
+  // Phase 2: Process unique images, only a few at a time to avoid heap exhaustion
   // Sharp image processing is memory-intensive, especially for large images
-  const BATCH_SIZE = 20
-  const imageIds = Array.from(uniqueImageIds)
+  await forEachWithConcurrency(
+    Array.from(uniqueImageIds),
+    IMAGE_CONCURRENCY,
+    async (imgId) => {
+      const imgPage = context.pages[imgId]
+      if (!imgPage || imgPage.formats) {
+        return // Already processed
+      }
 
-  for (let i = 0; i < imageIds.length; i += BATCH_SIZE) {
-    const batch = imageIds.slice(i, i + BATCH_SIZE)
-
-    // Process inage batch in parallel
-    await Promise.all(
-      batch.map(async (imgId) => {
-        const imgPage = context.pages[imgId]
-        if (!imgPage || imgPage.formats) {
-          return // Already processed
-        }
-
-        try {
-          const imageDetails = await getImageDetails(imgPage, options, config)
-          // Update context immediately
-          context.pages[imgId] = imageDetails
-        } catch (err) {
-          global.logger.error(`Error processing image ${imgId}: ${err.message}`)
-        }
-      }),
-    )
-  }
+      try {
+        // in place: page indexes and collections hold the image page
+        Object.assign(imgPage, await getImageDetails(imgPage, options, config))
+      } catch (err) {
+        global.logger.error(`Error processing image ${imgId}: ${err.message}`)
+      }
+    },
+  )
 
   // Phase 3: Update pages - process one at a time to minimize memory usage
 
@@ -283,7 +285,8 @@ const imageContextTransform = async (context, options, config, buildFlags) => {
     }
 
     if (modified) {
-      context.pages[pageId]._html = $.html()
+      // $.html() keeps the old page HTML in memory: store a flat copy
+      context.pages[pageId]._html = flattenString($.html())
     }
 
     // Clear the DOM to free memory

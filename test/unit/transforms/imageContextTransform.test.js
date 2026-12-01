@@ -76,7 +76,7 @@ describe("imageContextTransform", () => {
     const htmlPage = createMockPage({
       _meta: { id: "./post" },
       permalink: "/post/",
-      _html: '<img src="/images/test.jpg" alt="Test image">',
+      _html: '<p>café 日本 😀</p><img src="/images/test.jpg" alt="Test image">',
     })
 
     context.pages["./images/test.jpg"] = imagePage
@@ -88,6 +88,9 @@ describe("imageContextTransform", () => {
       config,
       buildFlags,
     )
+
+    // non-ASCII text is kept
+    assert.ok(result.pages["./post"]._html.includes("<p>café 日本 😀</p>"))
 
     // Image page should have derivatives
     assert.ok(result.pages["./images/test.jpg"].derivatives)
@@ -1253,8 +1256,8 @@ describe("imageContextTransform", () => {
     assert.equal(result.pages["./images/test.jpg"].sources.length, 2)
   })
 
-  it("should process images with batching", async () => {
-    // Create 25 images to test batching (batch size is 20)
+  it("should process more images than IMAGE_CONCURRENCY", async () => {
+    // Create 25 images: more than IMAGE_CONCURRENCY (20)
     for (let i = 0; i < 25; i++) {
       const imagePage = createMockPage({
         permalink: `/images/test${i}.jpg`,

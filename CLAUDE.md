@@ -121,7 +121,9 @@ Object hooks can have an `incrementalRebuild` function for conditional execution
 - `@id:some-id` — resolves by page ID + language
 - `@data:site.url` — resolves a lodash path into `context`
 
-**Performance-critical:** The transform uses a JSON string serialization trick (serialize page to JSON, regex match all `@attribute:value` patterns, batch replace). The comments explicitly warn against refactoring to use helper functions due to measured 40% overhead at ~1M+ calls per build. The transform bypasses `lookupHelpers` and uses `context._pageIndexes` Maps directly.
+**Performance-critical:** The transform uses a JSON string serialization trick (serialize each top-level page attribute to JSON, regex match all `@attribute:value` patterns, replace them in one regex pass, parse back only the attributes that changed). The comments explicitly warn against refactoring to use helper functions due to measured 40% overhead at ~1M+ calls per build. The transform bypasses `lookupHelpers` and uses `context._pageIndexes` Maps directly.
+
+**Memory-critical:** Transforms must update the page object in place, not return a copy: page indexes and collections hold the page objects, so a copy keeps the old page in memory too, which runs large sites out of memory. Store a `flattenString()` copy of any HTML built by cheerio (`$.html()`): the raw result keeps the parsed source HTML in memory.
 
 ### Page Indexing (`src/indexing/`)
 

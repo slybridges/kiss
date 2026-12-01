@@ -8,6 +8,7 @@ const { loadConfig } = require("./config")
 const {
   computePageId,
   computeParentId,
+  forEachWithConcurrency,
   getBuildEntries,
   getPageFromInputPath,
   relativeToAbsoluteAttributes,
@@ -996,8 +997,12 @@ const writeStaticSite = async (context, config, buildFlags) => {
   })
   let message = `Writing ${entries.length} pages and images`
   global.logger.info(message)
-  await Promise.all(
-    entries.map(async ([, page]) => {
+  // Write a few pages at a time: starting all writes at once allocates the
+  // buffers of every page and image encode together.
+  await forEachWithConcurrency(
+    entries,
+    config.defaults.writeConcurrency,
+    async ([, page]) => {
       if (page.excludeFromWrite) {
         global.logger.log(
           `- Page '${page._meta.id}' is marked as excludeFromWrite. Skipping.`,
@@ -1032,7 +1037,7 @@ const writeStaticSite = async (context, config, buildFlags) => {
           )
         }
       }
-    }),
+    },
   )
   const contextWriters = _.filter(config.writers, { scope: "CONTEXT" })
   if (contextWriters.length === 0) {

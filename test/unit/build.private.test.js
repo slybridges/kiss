@@ -27,6 +27,7 @@ const {
   _runHandlerHook,
   _computePageData,
   _runConfigHooks,
+  _writeStaticSite,
 } = build
 
 describe("build.js private functions", () => {
@@ -34,6 +35,51 @@ describe("build.js private functions", () => {
     mockGlobalLogger()
     global.logger.success = () => {}
     global.logger.counts = { error: 0, warn: 0 }
+  })
+
+  describe("_writeStaticSite", () => {
+    it("should write every page, at most writeConcurrency at the same time, even when one page fails", async () => {
+      // the failing page comes early: the pages after it must still be written
+      const ids = ["./a", "./fails", "./b", "./c", "./d", "./e"]
+      const errors = []
+      global.logger.error = (...args) => errors.push(args)
+      const context = {
+        pages: Object.fromEntries(
+          ids.map((id) => [
+            id,
+            { _meta: { id, outputType: "HTML" }, permalink: id + "/" },
+          ]),
+        ),
+      }
+      const written = []
+      let running = 0
+      let maxRunning = 0
+      const config = createMockConfig({ defaults: { writeConcurrency: 2 } })
+      config.writers = [
+        {
+          outputType: "HTML",
+          handler: async (page) => {
+            running++
+            maxRunning = Math.max(maxRunning, running)
+            await new Promise((resolve) => setImmediate(resolve))
+            running--
+            if (page._meta.id === "./fails") {
+              throw new Error("write failed")
+            }
+            written.push(page._meta.id)
+          },
+        },
+      ]
+
+      await _writeStaticSite(context, config, {})
+
+      assert.equal(maxRunning, 2)
+      assert.deepEqual(
+        written.sort(),
+        ids.filter((id) => id !== "./fails").sort(),
+      )
+      assert.equal(errors.length, 1)
+    })
   })
 
   describe("_computeBuildFlags", () => {

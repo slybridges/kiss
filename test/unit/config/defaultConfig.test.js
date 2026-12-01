@@ -69,6 +69,7 @@ describe("defaultConfig", () => {
     assert.equal(defaultConfig.defaults.descriptionLength, 160)
     assert.equal(defaultConfig.defaults.enablePageIndexes, true)
     assert.equal(defaultConfig.defaults.maxComputingRounds, 10)
+    assert.equal(defaultConfig.defaults.writeConcurrency, 16)
     assert(defaultConfig.defaults.pageData)
   })
 

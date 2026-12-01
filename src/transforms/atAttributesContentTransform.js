@@ -7,6 +7,13 @@ const {
   jsonSafeParse,
 } = require("../helpers")
 
+// same @attributes as AT_GENERIC_ATTRIBUTE_REGEX, in its own regex, so that
+// testing a resolved value never depends on the lastIndex of the shared one
+const NESTED_AT_ATTRIBUTE_REGEX = new RegExp(
+  AT_GENERIC_ATTRIBUTE_REGEX.source,
+  "g",
+)
+
 /**
  * Transform that finds and resolves @attributes in page content.
  *
@@ -14,16 +21,33 @@ const {
  * v1: Recursive object traversal - O(n*m*p) where n=pages, m=properties, p=depth
  * v2: JSON string manipulation - 4-5x faster on large sites
  * v3: Added centralized indexing with direct Map access - 7x faster
+ * v4: Per top-level attribute, page updated in place - much less memory on
+ *     large sites, and single-pass replacement
  *
  * CURRENT APPROACH:
  * Instead of recursively traversing every property of every page object,
  * we use JSON string manipulation combined with direct index lookups:
  *
- * 1. Convert entire page to JSON string once - O(m)
- * 2. Find all @attributes with single regex scan - O(s) where s=string length
- * 3. Resolve each unique @attribute once using direct Map lookups - O(a) where a=unique attributes
- * 4. Apply all replacements in single pass - O(s)
- * 5. Parse back to object - O(m)
+ * 1. Convert each top-level attribute that can hold an @attribute to a JSON
+ *    string - O(m)
+ * 2. Replace all @attributes in a single regex pass of each string. The
+ *    callback resolves each unique @attribute once, using direct Map
+ *    lookups - O(s + a) where s=string length, a=unique attributes
+ * 3. Parse back only the attributes that changed, and assign them to the
+ *    same page object - O(m)
+ * A resolved value is not searched again for @attributes: nested
+ * @attributes are not supported, and are logged as errors.
+ *
+ * MEMORY NOTE:
+ * - Do not go back to converting the whole page and returning a new object.
+ *   Page indexes and collections hold the page object, so they would keep the
+ *   old copy of every page in memory. And parsing back values that did not
+ *   change makes new copies of strings that pages share (e.g. cascaded data).
+ * - Only top-level attributes are replaced, so nested values stay shared
+ *   between pages: transforms that run after this one must not change them in
+ *   place. A page object held by another page stays shared only if it was
+ *   transformed first. If not, the holder gets its own copy, resolved for the
+ *   holder (lang, relative paths).
  *
  * FURTHER PERFORMANCE NOTE:
  * We use DIRECT Map.get() calls instead of helper  findPageBy* functions. This is intentional!
@@ -33,20 +57,6 @@ const {
  */
 
 const atAttributesContentTransform = (page, options, config, context) => {
-  const { jsonStr, specialValues } = jsonSafeStringify(page)
-  // Bail out early for pages without @attributes
-  // Quick string check is much faster than regex or traversal
-  if (!jsonStr.includes("@")) {
-    return page
-  }
-
-  // Find all unique @attributes in the JSON string
-  // Using matchAll to get all matches at once is more efficient than exec() in a loop
-  const matches = [...jsonStr.matchAll(AT_GENERIC_ATTRIBUTE_REGEX)]
-  if (matches.length === 0) {
-    return page // No attributes to process despite having @
-  }
-
   // PERFORMANCE OPTIMIZATION:
   // Create inline lookup helpers that use indexes when available, fallback when not.
   // These are defined INSIDE the transform to be inlined by V8's optimizer.
@@ -80,9 +90,6 @@ const atAttributesContentTransform = (page, options, config, context) => {
     : (id, lang) =>
         Object.values(pages).find((p) => p.id === id && p.lang === lang)
 
-  // Build replacement map - resolve each unique @attribute only once
-  // This avoids redundant resolutions for repeated attributes
-  const replacements = new Map()
   const resolvers = [
     { key: "data", handler: dataAttributeResolver },
     { key: "file", handler: fileAttributeResolver, pageAttribute: "permalink" },
@@ -94,23 +101,16 @@ const atAttributesContentTransform = (page, options, config, context) => {
     },
   ]
 
-  // Process each unique @attribute
-  for (const match of matches) {
-    const [fullMatch, attribute, value] = match
-
-    // Skip already resolved attributes (deduplication)
-    if (replacements.has(fullMatch)) {
-      continue
-    }
-
+  // Returns the text that replaces an @attribute. On error, the value without
+  // its @attribute: prefix.
+  const resolve = (attribute, value) => {
     // Find the appropriate resolver for this attribute type
     const resolver = resolvers.find((r) => r.key === attribute)
     if (!resolver) {
       global.logger.error(
         `Page '${page._meta.id}': unknown @attribute '${attribute}'`,
       )
-      replacements.set(fullMatch, value) // Keep original value on error
-      continue
+      return value
     }
 
     // Resolve the attribute using the appropriate handler
@@ -122,50 +122,88 @@ const atAttributesContentTransform = (page, options, config, context) => {
     })
     if (error) {
       global.logger.error(`Page '${page._meta.id}': ${error}`)
-      replacements.set(fullMatch, value) // Keep original value on error
-      continue
+      return value
     }
 
     // Handle page references vs direct values
+    let resolved = result
     if (resolver.pageAttribute) {
       // Result is a page object - extract the requested attribute
       if (result.excludeFromWrite) {
         global.logger.error(
           `Page '${page._meta.id}': @${attribute} resolved '${value}' but page is marked as excludeFromWrite`,
         )
-        replacements.set(fullMatch, value)
-        continue
+        return value
       }
-      if (!result[resolver.pageAttribute]) {
+      resolved = result[resolver.pageAttribute]
+      if (!resolved) {
         global.logger.error(
           `Page '${page._meta.id}': @${attribute} resolved '${value}' but page is missing attribute '${resolver.pageAttribute}'`,
         )
-        replacements.set(fullMatch, value)
-        continue
+        return value
       }
-      replacements.set(fullMatch, result[resolver.pageAttribute])
-    } else {
-      // Result is a direct value
-      replacements.set(fullMatch, result)
+    }
+    // The resolved value is written inside a string
+    if (resolved instanceof Date && !isNaN(resolved)) {
+      return resolved.toJSON()
+    }
+    if (["string", "number", "boolean", "bigint"].includes(typeof resolved)) {
+      return String(resolved)
+    }
+    const type =
+      resolved instanceof Date
+        ? "invalid date"
+        : resolved === null
+          ? "null"
+          : typeof resolved
+    global.logger.error(
+      `Page '${page._meta.id}': @${attribute} resolved '${value}' to a value of type '${type}'. Expected a string, a number, a boolean or a date.`,
+    )
+    return value
+  }
+
+  // Resolve each unique @attribute only once, and keep its replacement text
+  // escaped for JSON (quotes, newlines, etc.), without the surrounding quotes
+  const replacements = new Map()
+  const replace = (fullMatch, attribute, value) => {
+    if (!replacements.has(fullMatch)) {
+      const text = JSON.stringify(resolve(attribute, value)).slice(1, -1)
+      // test the text exactly as it is written in the JSON string, for
+      // @attributes of a type that would be resolved (not e.g. user@host:8080)
+      const nested = [...text.matchAll(NESTED_AT_ATTRIBUTE_REGEX)]
+      if (nested.some(([, type]) => resolvers.some((r) => r.key === type))) {
+        global.logger.error(
+          `Page '${page._meta.id}': ${fullMatch} resolved to a value that holds an @attribute. Nested @attributes are not resolved.`,
+        )
+      }
+      replacements.set(fullMatch, text)
+    }
+    return replacements.get(fullMatch)
+  }
+
+  // Replace the @attributes of each top-level attribute, and parse back only
+  // the ones that changed (see MEMORY NOTE above)
+  for (const key of Object.keys(page)) {
+    const value = page[key]
+    // functions, numbers, etc. can't hold @attributes
+    if (typeof value !== "string" && typeof value !== "object") {
+      continue
+    }
+    // Quick check first: JSON.stringify is much faster than jsonSafeStringify,
+    // and a string check is much faster than regex. JSON.stringify returns
+    // undefined for a toJSON() that returns undefined. Null and dates have no @.
+    const quick = typeof value === "string" ? value : JSON.stringify(value)
+    if (!quick?.includes("@")) {
+      continue
+    }
+    const { jsonStr, specialValues } = jsonSafeStringify(value)
+    const replaced = jsonStr.replace(AT_GENERIC_ATTRIBUTE_REGEX, replace)
+    if (replaced !== jsonStr) {
+      // jsonSafeParse restores the special values (functions, dates, undefined)
+      page[key] = jsonSafeParse(replaced, specialValues)
     }
   }
-
-  // Apply all replacements in a single pass
-  // Sort by length to replace longer matches first (avoids substring replacement issues)
-  // Example: @id:homepage should be replaced before @id:home
-  let processedStr = jsonStr
-  const sortedReplacements = [...replacements.entries()].sort(
-    (a, b) => b[0].length - a[0].length,
-  )
-
-  for (const [from, to] of sortedReplacements) {
-    // Escape the replacement value for JSON (handles quotes, newlines, etc.)
-    const jsonSafeTo = JSON.stringify(to).slice(1, -1) // Remove surrounding quotes
-    processedStr = processedStr.replaceAll(from, jsonSafeTo)
-  }
-
-  // Parse back to object, restoring special values (functions, dates, undefined)
-  return jsonSafeParse(processedStr, specialValues)
+  return page
 }
 
 module.exports = atAttributesContentTransform

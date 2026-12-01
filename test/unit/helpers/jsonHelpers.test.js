@@ -1,6 +1,10 @@
 const { describe, it } = require("node:test")
 const assert = require("assert/strict")
-const { jsonSafeStringify, jsonSafeParse } = require("../../../src/helpers")
+const {
+  flattenString,
+  jsonSafeStringify,
+  jsonSafeParse,
+} = require("../../../src/helpers")
 
 describe("jsonSafeStringify", () => {
   it("should handle regular objects", () => {
@@ -256,5 +260,12 @@ describe("jsonSafeParse", () => {
     assert.deepEqual(restored.emptyArr, [])
     assert.deepEqual(restored.nested.emptyObj, {})
     assert.deepEqual(restored.nested.emptyArr, [])
+  })
+})
+
+describe("flattenString", () => {
+  it("returns an equal string, lone surrogates and non-ASCII characters included", () => {
+    const str = 'café 日本 😀 lone:\ud83d "quotes" \\ \n end'
+    assert.equal(flattenString(str), str)
   })
 })
